@@ -1534,6 +1534,7 @@ ConfigManager.DEFAULTS = {
     autoBuyShopEnabled = false,
     selectedShopItems = {},
     fastPurchaseMode = false,
+    instantBuy = true,
     purchaseDelaySec = 0.25,
     autoRetry = true,
     maxPurchaseRetries = 3,
@@ -1717,6 +1718,7 @@ function ConfigManager:normalize(raw)
         autoBuyShopEnabled = false,
         selectedShopItems = normalizeSelectedShopItems(src.selectedShopItems),
         fastPurchaseMode = normalizeBool(src.fastPurchaseMode, d.fastPurchaseMode),
+        instantBuy = normalizeBool(src.instantBuy, d.instantBuy),
         purchaseDelaySec = clampNumber(src.purchaseDelaySec, 0.08, 10.0, d.purchaseDelaySec),
         autoRetry = normalizeBool(src.autoRetry, d.autoRetry),
         maxPurchaseRetries = math.floor(clampNumber(src.maxPurchaseRetries, 0, 10, d.maxPurchaseRetries)),
@@ -4037,6 +4039,16 @@ function ShopScanner:refreshDynamicStates()
     return true, nil, self.items
 end
 
+function ShopScanner:refreshItem(key)
+    local rec = self.byKey[key]
+    if not rec then return end
+    local u = self:_buildItemRecord(rec.raw, rec.currency == "Tokens")
+    if u then
+        rec.price, rec.stockLeft, rec.stockMax = u.price, u.stockLeft, u.stockMax
+        rec.stockText, rec.available, rec.statusText = u.stockText, u.available, u.statusText
+    end
+end
+
 function ShopScanner:getItems()
     return self.items
 end
@@ -4146,7 +4158,7 @@ function PurchaseManager:executePurchase(item, shouldContinue)
         return "LOCKED", "Transaction already in progress"
     end
 
-    self.scanner:refreshDynamicStates()
+    self.scanner:refreshItem(item.key)
     local fresh = self.scanner:getItem(item.key) or item
 
     if not fresh.autoBuyable or not fresh.available then
@@ -4169,9 +4181,11 @@ function PurchaseManager:executePurchase(item, shouldContinue)
     end
     if balKnown and balance < fresh.price then
         local msg = string.format("Insufficient %s (%s < %s)", fresh.currency, formatComma(balance), formatComma(fresh.price))
-        fresh.lastTxStatus = "No " .. fresh.currency
-        self.stats.skipped = self.stats.skipped + 1
-        self.logger:log("SKIPPED", fresh.name, fresh.itemId, priceText, msg)
+        if fresh.lastTxStatus ~= "No " .. fresh.currency then
+            fresh.lastTxStatus = "No " .. fresh.currency
+            self.stats.skipped = self.stats.skipped + 1
+            self.logger:log("SKIPPED", fresh.name, fresh.itemId, priceText, msg)
+        end
         return "SKIPPED", msg
     end
 
@@ -4204,7 +4218,7 @@ function PurchaseManager:executePurchase(item, shouldContinue)
             self:_recordSpend(fresh.currency, fresh.price)
             fresh.lastTxStatus = "Bought"
             self.logger:log("SUCCESS", fresh.name, fresh.itemId, priceText, "Purchased successfully")
-            self.scanner:refreshDynamicStates()
+            self.scanner:refreshItem(fresh.key)
             return "SUCCESS", "Purchased " .. fresh.name
         else
             lastErr = tostring(msgBuy or "Rejected")
@@ -4216,7 +4230,7 @@ function PurchaseManager:executePurchase(item, shouldContinue)
 
         self.logger:log("RETRY", fresh.name, fresh.itemId, priceText,
             string.format("Retry %d/%d after error: %s", attempt, maxRetries, lastErr))
-        task.wait(0.35)
+        task.wait(self.config:get("instantBuy") and 0 or 0.35)
     end
 
     fresh.lastTxStatus = "Failed"
@@ -4226,7 +4240,7 @@ function PurchaseManager:executePurchase(item, shouldContinue)
         self.errorHandler:report(self.errorHandler.CODES.PURCHASE_FAILED,
             string.format("%s (#%d): %s", fresh.name, fresh.itemId, lastErr), { critical = false })
     end
-    self.scanner:refreshDynamicStates()
+    self.scanner:refreshItem(fresh.key)
     return "FAILED", lastErr
 end
 
@@ -4432,6 +4446,9 @@ function AutoBuyShop:_isTokenValid(token)
 end
 
 function AutoBuyShop:_getStepDelay()
+    if self.config:get("instantBuy") == true then
+        return 0 -- task.wait(0) tetap memberi 1 frame agar game tidak freeze
+    end
     if self.config:get("fastPurchaseMode") == true then
         return 0.08
     end
@@ -4443,13 +4460,17 @@ function AutoBuyShop:_runLoop(token)
         return self:_isTokenValid(token) and not self.paused
     end
 
+    local cooldown = {} -- item gagal / saldo kurang tidak dicoba terus-menerus
+    local lastUiRefresh = 0
+
     while self:_isTokenValid(token) do
         if self.paused then
             task.wait(0.12)
             continue
         end
 
-        if self.config:get("autoRefreshShop") == true then
+        if os.clock() - lastUiRefresh >= 0.5 then
+            lastUiRefresh = os.clock()
             self.scanner:refreshDynamicStates()
         end
 
@@ -4459,68 +4480,49 @@ function AutoBuyShop:_runLoop(token)
             return
         end
 
-        local purchasedInPass = 0
-        local waitingReason = nil
+        local bought = 0
 
         for _, item in ipairs(queue) do
-            if not shouldContinue() then
-                break
-            end
+            if not shouldContinue() then break end
+            if os.clock() < (cooldown[item.key] or 0) then continue end
 
-            self.currentItemName = item.name
-            self.currentItemId = item.itemId
-
-            self.scanner:refreshDynamicStates()
+            self.scanner:refreshItem(item.key)
             local fresh = self.scanner:getItem(item.key) or item
+            self.currentItemName = fresh.name
+            self.currentItemId = fresh.itemId
 
             if not fresh.autoBuyable or not fresh.available then
-                if self.config:get("autoSkipUnavailable") == true then
-                    fresh.lastTxStatus = fresh.statusText
-                    self.purchaseManager.stats.skipped = self.purchaseManager.stats.skipped + 1
-                    self.logger:log("SKIPPED", fresh.name, fresh.itemId,
-                        string.format("%s %s", formatComma(fresh.price), fresh.currency), fresh.statusText)
-                    waitingReason = fresh.statusText
-                    self:_emitMonitor()
-                    task.wait(0.05)
-                    continue
-                else
+                if self.config:get("autoSkipUnavailable") ~= true then
                     self.purchaseStatus = "Waiting: " .. fresh.name .. " (" .. fresh.statusText .. ")"
-                    self:_emitMonitor()
-                    task.wait(0.75)
-                    waitingReason = fresh.statusText
                     break
                 end
+                if fresh.lastTxStatus ~= fresh.statusText then -- log sekali saja
+                    fresh.lastTxStatus = fresh.statusText
+                    self.purchaseManager.stats.skipped += 1
+                    self.logger:log("SKIPPED", fresh.name, fresh.itemId,
+                        string.format("%s %s", formatComma(fresh.price), fresh.currency), fresh.statusText)
+                end
+                continue
             end
 
-            self.purchaseStatus = "Buying " .. fresh.name .. "..."
-            self:_emitMonitor()
-
             local outcome, msg = self.purchaseManager:executePurchase(fresh, shouldContinue)
-            if outcome == "CANCELLED" then
-                break
-            elseif outcome == "SUCCESS" then
-                purchasedInPass = purchasedInPass + 1
+            if outcome == "CANCELLED" then break end
+
+            if outcome == "SUCCESS" then
+                bought += 1
                 self.purchaseStatus = "Bought " .. fresh.name
-            elseif outcome == "SKIPPED" then
-                self.purchaseStatus = "Skipped: " .. tostring(msg)
-                waitingReason = msg
-            elseif outcome == "FAILED" then
-                self.purchaseStatus = "Failed: " .. tostring(msg)
-                waitingReason = msg
+            else
+                cooldown[item.key] = os.clock() + (self.config:get("instantBuy") and 0 or 1)
+                self.purchaseStatus = outcome .. ": " .. tostring(msg)
             end
 
             self:_emitMonitor()
             task.wait(self:_getStepDelay())
         end
 
-        if not self:_isTokenValid(token) then
-            break
-        end
-
-        if purchasedInPass == 0 and not self.paused then
-            self.purchaseStatus = waitingReason and ("Waiting (" .. tostring(waitingReason) .. ")") or "Waiting for availability..."
+        if bought == 0 then
             self:_emitMonitor()
-            task.wait(1.0)
+            task.wait(self.config:get("instantBuy") and 0 or 0.1)
         end
     end
 end
@@ -12035,6 +12037,7 @@ function GUI:_buildShopSectionC_Settings(parent, order)
     local sec = self:_createSection(parent, order, "SECTION C - BUYSHOP SETTINGS")
 
     self:_createToggle(sec, 1, "Fast Purchase Mode", "fastPurchaseMode")
+    self:_createToggle(sec, 7, "Instant Buy (Tanpa Delay)", "instantBuy")
     self:_createNumberInput(sec, 2, "Purchase Delay (sec, 0.08-10)", "purchaseDelaySec", false)
     self:_createToggle(sec, 3, "Auto Retry Failed Purchase", "autoRetry")
     self:_createNumberInput(sec, 4, "Max Purchase Retries (0-10)", "maxPurchaseRetries", true)
